@@ -12,13 +12,21 @@ from sqlalchemy.types import VARCHAR, BigInteger, Integer
 
 try:
     from .db import engine
-    from .remind_schedule import calc_next_remind_at, reschedule_with_new_hour
+    from .remind_schedule import (
+        DEFAULT_REMIND_INTERVAL_DAYS,
+        calc_next_remind_at,
+        reschedule_with_new_hour,
+    )
 except BaseException:
     import sys
 
     sys.path.append("../utils")
     from db import engine
-    from remind_schedule import calc_next_remind_at, reschedule_with_new_hour
+    from remind_schedule import (
+        DEFAULT_REMIND_INTERVAL_DAYS,
+        calc_next_remind_at,
+        reschedule_with_new_hour,
+    )
 
 Base = declarative_base()
 
@@ -42,6 +50,7 @@ class ReactionParameter:
     remind: int | None
     next_remind_at: datetime | None
     ping_id: list[int]
+    remind_interval_days: int
 
 
 class ReactionAggregation(Base):
@@ -62,6 +71,12 @@ class ReactionAggregation(Base):
     )  # 旧リマインド管理カラム（未使用、互換のため残置）
     next_remind_at = Column(DATETIME, default=None)  # 次回リマインド予定時刻
     ping_id = Column(VARCHAR, default="")  # メンション先のID
+    remind_interval_days = Column(
+        Integer,
+        nullable=False,
+        default=DEFAULT_REMIND_INTERVAL_DAYS,
+        server_default=str(DEFAULT_REMIND_INTERVAL_DAYS),
+    )  # リマインド間隔(日)
 
 
 class AggregationManager:
@@ -110,6 +125,7 @@ class AggregationManager:
             remind=db_data[0].remind,
             next_remind_at=next_remind_at,
             ping_id=ping_id_list,
+            remind_interval_days=db_data[0].remind_interval_days,
         )
         return db_data_raw
 
@@ -122,6 +138,11 @@ class AggregationManager:
                     "PRAGMA table_info(reactionaggregation)"
                 )
                 columns = {row[1] for row in result.fetchall()}
+                if "remind_interval_days" not in columns:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE reactionaggregation ADD COLUMN remind_interval_days "
+                        f"INTEGER NOT NULL DEFAULT {DEFAULT_REMIND_INTERVAL_DAYS}"
+                    )
                 if "next_remind_at" not in columns:
                     await conn.exec_driver_sql(
                         "ALTER TABLE reactionaggregation ADD COLUMN next_remind_at DATETIME"
@@ -147,6 +168,7 @@ class AggregationManager:
         author_id: int,
         created_at: datetime,
         ping_id: str,
+        remind_interval_days: int = DEFAULT_REMIND_INTERVAL_DAYS,
     ) -> None:
         """リアクション集計のパラメータを登録する関数
 
@@ -159,6 +181,7 @@ class AggregationManager:
             author_id (int): 集計者のID
             created_at (datetime): 作成日時
             ping_id (str): 対象のID
+            remind_interval_days (int): リマインド間隔(日)
         """
         async with AsyncSession(engine) as session:
             async with session.begin():
@@ -171,6 +194,7 @@ class AggregationManager:
                     author_id=author_id,
                     created_at=created_at,
                     ping_id=ping_id,
+                    remind_interval_days=remind_interval_days,
                 )
 
                 session.add(new_aggregation)
@@ -354,6 +378,24 @@ class AggregationManager:
                 )
                 await session.execute(stmt)
 
+    async def set_value_to_remind_interval_days(
+        self, message_id: int, days: int
+    ) -> None:
+        """リマインド間隔(日)をセットする関数
+
+        Args:
+            message_id (int): メッセージID
+            days (int): リマインド間隔(日)
+        """
+        async with AsyncSession(engine) as session:
+            async with session.begin():
+                stmt = (
+                    update(ReactionAggregation)
+                    .where(ReactionAggregation.message_id == message_id)
+                    .values(remind_interval_days=days)
+                )
+                await session.execute(stmt)
+
     async def get_notified_aggregation(self) -> list[ReactionParameter] | None:
         """通知済みのリアクション集計を取得する関数
 
@@ -421,7 +463,10 @@ class AggregationManager:
             if reaction.next_remind_at is None:
                 continue
             new_next_remind_at = reschedule_with_new_hour(
-                reaction.next_remind_at, new_hour, now
+                reaction.next_remind_at,
+                new_hour,
+                now,
+                reaction.remind_interval_days,
             )
             await self.set_value_to_next_remind_at(
                 reaction.message_id, new_next_remind_at

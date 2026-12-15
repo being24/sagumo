@@ -206,3 +206,25 @@ async def test_reschedule_unfinished_by_new_hour(test_engine):
     )
     assert row32 is not None
     assert row32.next_remind_at == next_remind_at_jst_21  # 完了済みは対象外で不変
+
+
+@pytest.mark.asyncio
+async def test_remind_interval_days_default_and_update(test_engine):
+    mng = ram.AggregationManager()
+    await mng.create_table()
+    await mng.register_aggregation(
+        message_id=90,
+        command_id=1,
+        guild_id=900,
+        channel_id=1,
+        target_value=5,
+        author_id=1,
+        created_at=datetime.now(tz=UTC),
+        ping_id="",
+    )
+    row = await mng.get_aggregation(90)
+    assert row is not None and row.remind_interval_days == 3
+
+    await mng.set_value_to_remind_interval_days(90, 5)
+    row = await mng.get_aggregation(90)
+    assert row is not None and row.remind_interval_days == 5
