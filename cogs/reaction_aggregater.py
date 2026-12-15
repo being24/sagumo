@@ -11,13 +11,20 @@ from sqlalchemy.sql.elements import Null
 from .utils.common import CommonUtil
 from .utils.dm_notification_role_manager import DMNotificationRoleManager
 from .utils.reaction_aggregation_manager import AggregationManager, ReactionParameter
-from .utils.remind_schedule import calc_next_remind_at
+from .utils.remind_schedule import (
+    DEFAULT_REMIND_INTERVAL_DAYS,
+    MAX_REMIND_INTERVAL_DAYS,
+    MIN_REMIND_INTERVAL_DAYS,
+    calc_next_remind_at,
+    reschedule_with_new_interval,
+)
 from .utils.setting_manager import SettingManager
 
 c = CommonUtil()
 logger = logging.getLogger("discord")
 
-target_value_dict: dict[str, int] = {}
+# custom_id -> (目標値, リマインド間隔日数)
+target_value_dict: dict[str, tuple[int, int]] = {}
 
 
 async def app_has_bot_manager(interaction: discord.Interaction) -> bool:
@@ -125,10 +132,7 @@ class Select(discord.ui.RoleSelect):
         if isinstance(interaction.message, discord.Message):
             await c.delete_after(interaction.message)
 
-        target_value = target_value_dict.pop(self.custom_id)
-        if target_value is None:
-            logger.warning("target_value is None")
-            return
+        target_value, remind_interval_days = target_value_dict.pop(self.custom_id)
 
         if interaction.guild is None:
             logger.warning("guild is None")
@@ -181,6 +185,7 @@ class Select(discord.ui.RoleSelect):
             author_id=interaction.user.id,
             created_at=now,
             ping_id=insert_roles_str,
+            remind_interval_days=remind_interval_days,
         )
 
         # DM送信処理
@@ -213,10 +218,7 @@ class PersonalSelect(discord.ui.UserSelect):
         if isinstance(interaction.message, discord.Message):
             await c.delete_after(interaction.message)
 
-        target_value = target_value_dict.pop(self.custom_id)
-        if target_value is None:
-            logger.warning("target_value is None")
-            return
+        target_value, remind_interval_days = target_value_dict.pop(self.custom_id)
 
         if interaction.guild is None:
             logger.warning("guild is None")
@@ -269,6 +271,7 @@ class PersonalSelect(discord.ui.UserSelect):
             author_id=interaction.user.id,
             created_at=now,
             ping_id=insert_roles_str,
+            remind_interval_days=remind_interval_days,
         )
         # DM送信処理
         if self.cog:
@@ -656,12 +659,19 @@ class ReactionAggregator(commands.Cog):
     @app_commands.command(name="count")
     @app_commands.check(app_has_bot_user)
     @app_commands.guild_only()
-    async def count(self, interaction: discord.Interaction, target_value: int):
-        """リアクション集計を開始するコマンド
-
-        Args:
-            target_value (int): 集計するリアクションの数
-        """
+    @app_commands.describe(
+        target_value="集計するリアクションの数",
+        remind_interval_days="リマインドの間隔(日、1-7、既定3)",
+    )
+    async def count(
+        self,
+        interaction: discord.Interaction,
+        target_value: int,
+        remind_interval_days: app_commands.Range[
+            int, MIN_REMIND_INTERVAL_DAYS, MAX_REMIND_INTERVAL_DAYS
+        ] = DEFAULT_REMIND_INTERVAL_DAYS,
+    ):
+        """リアクション集計を開始するコマンド"""
 
         if target_value <= 0:
             await interaction.response.send_message("引数を正しく入力してください")
@@ -670,7 +680,10 @@ class ReactionAggregator(commands.Cog):
         await interaction.response.send_message("対象を選択してください", view=view)
 
         view.message = await interaction.original_response()
-        target_value_dict[view.select.custom_id] = target_value
+        target_value_dict[view.select.custom_id] = (
+            target_value,
+            remind_interval_days,
+        )
 
     @count.error
     async def count_error(self, interaction: discord.Interaction, error: Exception):
@@ -687,12 +700,19 @@ class ReactionAggregator(commands.Cog):
     @app_commands.command(name="personal_count")
     @app_commands.check(app_has_bot_user)
     @app_commands.guild_only()
-    async def personal_count(self, interaction: discord.Interaction, target_value: int):
-        """個人向けのリアクション集計を開始するコマンド
-
-        Args:
-            target_value (int): 集計するリアクションの数
-        """
+    @app_commands.describe(
+        target_value="集計するリアクションの数",
+        remind_interval_days="リマインドの間隔(日、1-7、既定3)",
+    )
+    async def personal_count(
+        self,
+        interaction: discord.Interaction,
+        target_value: int,
+        remind_interval_days: app_commands.Range[
+            int, MIN_REMIND_INTERVAL_DAYS, MAX_REMIND_INTERVAL_DAYS
+        ] = DEFAULT_REMIND_INTERVAL_DAYS,
+    ):
+        """個人向けのリアクション集計を開始するコマンド"""
 
         if target_value <= 0:
             await interaction.response.send_message("引数を正しく入力してください")
@@ -701,7 +721,10 @@ class ReactionAggregator(commands.Cog):
         await interaction.response.send_message("対象を選択してください", view=view)
 
         view.message = await interaction.original_response()
-        target_value_dict[view.select.custom_id] = target_value
+        target_value_dict[view.select.custom_id] = (
+            target_value,
+            remind_interval_days,
+        )
 
     @personal_count.error
     async def personal_count_error(
@@ -845,6 +868,70 @@ class ReactionAggregator(commands.Cog):
         if not isinstance(interaction.channel, discord.abc.Messageable):
             return
         await interaction.channel.send(f"エラーが発生しました。{error}")
+
+    @app_commands.command(name="remind_interval")
+    @app_commands.check(app_has_bot_user)
+    @app_commands.guild_only()
+    @app_commands.describe(
+        message_id_str="対象のリアクション集計のメッセージID",
+        remind_interval_days="リマインドの間隔(日、1-7)",
+    )
+    async def remind_interval(
+        self,
+        interaction: discord.Interaction,
+        message_id_str: str,
+        remind_interval_days: app_commands.Range[
+            int, MIN_REMIND_INTERVAL_DAYS, MAX_REMIND_INTERVAL_DAYS
+        ],
+    ):
+        """リアクション集計のリマインド間隔を変更するコマンド"""
+        if interaction.guild is None:
+            return
+
+        reaction = None
+        if message_id_str.isdecimal():
+            reaction = await self.aggregation_mng.get_aggregation(int(message_id_str))
+        # 他サーバーの集計を変更できないようguild_idも照合する
+        if reaction is None or reaction.guild_id != interaction.guild.id:
+            await interaction.response.send_message(
+                f"ID : {message_id_str}はリアクション集計対象ではありません",
+                ephemeral=True,
+            )
+            return
+
+        await self.aggregation_mng.set_value_to_remind_interval_days(
+            reaction.message_id, remind_interval_days
+        )
+        if reaction.next_remind_at is not None:
+            offset = await self.setting_mng.get_remind_hour_offset(reaction.guild_id)
+            await self.aggregation_mng.set_value_to_next_remind_at(
+                reaction.message_id,
+                reschedule_with_new_interval(
+                    reaction.next_remind_at,
+                    reaction.remind_interval_days,
+                    remind_interval_days,
+                    discord.utils.utcnow(),
+                    21 + offset,
+                ),
+            )
+        await interaction.response.send_message(
+            f"ID : {reaction.message_id}のリマインド間隔を{remind_interval_days}日に変更しました"
+        )
+
+    @remind_interval.error
+    async def remind_interval_error(
+        self, interaction: discord.Interaction, error: Exception
+    ):
+        if isinstance(error, commands.CheckFailure):
+            await interaction.response.send_message(
+                "このコマンドを実行する権限がありません", ephemeral=True
+            )
+            return
+        logger.error(f"Error in remind_interval: {error}")
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                f"エラーが発生しました。{error}", ephemeral=True
+            )
 
     @app_commands.command(name="add_role")
     @app_commands.check(app_has_bot_manager)
@@ -1193,7 +1280,7 @@ class ReactionAggregator(commands.Cog):
     async def remind(self) -> None:
         """リマインドを行う関数
 
-        初回は集計作成から12時間後に送信し、以降は1週間間隔でギルド設定の時刻
+        初回は集計作成から12時間後に送信し、以降は集計ごとに設定した間隔（既定3日）でギルド設定の時刻
         （既定21時、±1時間で調整可）に送る。
         """
 
@@ -1217,17 +1304,20 @@ class ReactionAggregator(commands.Cog):
                     offset = await self.setting_mng.get_remind_hour_offset(
                         reaction.guild_id
                     )
-                    # 送信直後の再送を防ぐため、直近21時ではなく1週間後を
+                    # 送信直後の再送を防ぐため、直近21時ではなく間隔日数後を
                     # 基準にした直近21時を初回の次回予定とする
                     next_remind_at = calc_next_remind_at(
-                        now + timedelta(days=7), 21 + offset
+                        now + timedelta(days=reaction.remind_interval_days),
+                        21 + offset,
                     )
                 else:
                     if now < reaction.next_remind_at:
                         continue
                     # 2回目以降は直近hourの再計算をせず単純加算する
-                    # （送信が予定時刻より遅れると繰り上がりで8日間隔になるため）
-                    next_remind_at = reaction.next_remind_at + timedelta(days=7)
+                    # （送信が予定時刻より遅れると繰り上がりで間隔が1日延びるため）
+                    next_remind_at = reaction.next_remind_at + timedelta(
+                        days=reaction.remind_interval_days
+                    )
 
                 await self.send_remind(reaction, next_remind_at, elapsed_time)
             except Exception:
